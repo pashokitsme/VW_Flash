@@ -29,6 +29,7 @@ from lib.modules import (
     simos18,
     simos1810,
     simos184,
+    dq200mqb_gen2,
     dq250mqb,
     dq381,
     simos16,
@@ -66,6 +67,9 @@ block_number_help = []
 for name, number in flash_info.block_name_to_number.items():
     block_number_help.append(name)
     block_number_help.append(str(number))
+for extra in ("DRIVER", "ASW"):
+    if extra not in block_number_help:
+        block_number_help.append(extra)
 
 # Set up the argument/parser with run options
 parser = argparse.ArgumentParser(
@@ -87,6 +91,7 @@ parser.add_argument(
         "flash_unlock",
         "get_ecu_info",
         "get_dtcs",
+        "probe",
         "log",
     ],
     required=True,
@@ -112,7 +117,17 @@ parser.add_argument(
 )
 
 parser.add_argument("--dsg", help="Perform MQB-DQ250 DSG actions.", action="store_true")
+parser.add_argument(
+    "--dq200g2",
+    help="Perform MQB-DQ200G2 (0CW, SW 09xx-19xx) DSG actions.",
+    action="store_true",
+)
 parser.add_argument("--dq381", help="Perform DQ381 flash actions.", action="store_true")
+parser.add_argument(
+    "--probe-sa2",
+    help="When used with --action probe, also test Programming Session + SA2 auth (no erase/write) and hard-reset.",
+    action="store_true",
+)
 parser.add_argument(
     "--unsafe_haldex",
     help="Perform Haldex actions, unsafe to flash modified files!",
@@ -206,6 +221,9 @@ if args.simos16:
 if args.dsg:
     flash_info = dq250mqb.dsg_flash_info
 
+if args.dq200g2:
+    flash_info = dq200mqb_gen2.dsg_flash_info
+
 if args.haldex:
     flash_info = haldex4motion.haldex_flash_info
 
@@ -214,7 +232,7 @@ if args.dq381:
 
 flash_utils = simos_flash_utils
 
-if args.dsg:
+if args.dsg or args.dq200g2:
     flash_utils = dsg_flash_utils
 
 if args.dq381:
@@ -241,7 +259,7 @@ if args.interface == "SocketCAN":
 def input_blocks_from_frf(frf_path: str) -> dict[str, BlockData]:
     frf_data = Path(frf_path).read_bytes()
     (flash_data, allowed_boxcodes) = extract_flash_from_frf(
-        frf_data, flash_info, is_dsg=args.dsg
+        frf_data, flash_info, is_dsg=(args.dsg or args.dq200g2)
     )
     input_blocks = {}
     for i in flash_info.block_names_frf.keys():
@@ -250,7 +268,7 @@ def input_blocks_from_frf(frf_path: str) -> dict[str, BlockData]:
     return input_blocks
 
 
-if args.action == "flash_cal":
+if args.action == "flash_cal" and not args.block:
     args.block = ["CAL"]
 
 # if the number of block args doesn't match the number of file args, log it and exit
@@ -369,9 +387,13 @@ elif args.action == "flash_cal":
     logger.info(binfile_handler.input_block_info(input_blocks))
 
     cal_flash_blocks = {}
+    driver_block_num = flash_info.block_name_to_number.get("DRIVER")
 
     for filename in input_blocks:
         input_block = input_blocks[filename]
+        if driver_block_num is not None and input_block.block_number == driver_block_num:
+            cal_flash_blocks[filename] = input_block
+            continue
         if input_block.block_number != flash_info.block_name_to_number["CAL"]:
             continue
         file_box_code = str(
@@ -467,6 +489,18 @@ elif args.action == "get_dtcs":
     [t.write(str(dtc) + " : " + dtcs[dtc]) for dtc in dtcs]
 
     t.close()
+
+elif args.action == "probe":
+    result = flash_uds.probe_tcu(
+        flash_info,
+        interface=args.interface,
+        test_sa2=args.probe_sa2,
+    )
+    for did, val in result["ecu_info"].items():
+        print(f"{did} : {val}")
+    print(f"Preconditions (0x0203) OK : {result['preconditions_ok']}")
+    if result["sa2_tested"]:
+        print(f"SA2 Security Access (0x27 lvl 17) OK : {result['sa2_ok']}")
 
 elif args.action == "log":
     logger = hsl_logger(

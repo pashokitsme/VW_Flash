@@ -9,9 +9,15 @@ from lib.constants import internal_path
 
 
 class DSG(CryptoInterface):
+    def __init__(self, key_file: str = "mqb_dsg_key.bin"):
+        self.key_file = key_file
+
+    def _load_key(self) -> bytes:
+        dsg_key = internal_path("data", self.key_file)
+        return pathlib.Path(dsg_key).read_bytes()
+
     def decrypt(self, data: bytes):
-        dsg_key = internal_path("data", "mqb_dsg_key.bin")
-        dsg_key_bytes = pathlib.Path(dsg_key).read_bytes()
+        dsg_key_bytes = self._load_key()
         counter = 0
         offset = 0
         rolling_stream_offset = 0
@@ -29,8 +35,7 @@ class DSG(CryptoInterface):
         return bytes(output_data)
 
     def encrypt(self, data: bytes):
-        dsg_key = internal_path("data", "mqb_dsg_key.bin")
-        dsg_key_bytes = pathlib.Path(dsg_key).read_bytes()
+        dsg_key_bytes = self._load_key()
         counter = 0
         offset = 0
         rolling_stream_offset = 0

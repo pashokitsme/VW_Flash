@@ -1,10 +1,11 @@
 import logging
+import struct
+import zlib
 
 from . import lzss_helper as lzss
 from . import dsg_checksum as dsg_checksum
 from . import constants as constants
 from . import flash_uds
-from .modules import dq250mqb
 from .constants import BlockData, FlashInfo, PreparedBlockData
 
 from typing import Optional
@@ -82,13 +83,11 @@ def prepare_blocks(flash_info: constants.FlashInfo, input_blocks: dict, callback
         binary_data = block.block_bytes
         blocknum = block.block_number
         try:
-            boxcode = binary_data[
-                dq250mqb.box_code_location_dsg[blocknum][
-                    0
-                ] : dq250mqb.box_code_location_dsg[blocknum][1]
-            ].decode()
-
-        except:
+            loc = flash_info.box_code_location[blocknum]
+            boxcode = (
+                binary_data[loc[0] : loc[1]].decode() if loc[1] > loc[0] else "-"
+            )
+        except Exception:
             boxcode = "-"
 
         if callback:
@@ -119,8 +118,11 @@ def prepare_blocks(flash_info: constants.FlashInfo, input_blocks: dict, callback
 
         if blocknum > 2:
             should_erase = True
+            uds_checksum = flash_info.block_checksums[blocknum]
         else:
             should_erase = False
+            # Block 2 (RAM Flash Driver) is validated externally via CRC32 of its uncompressed bytes.
+            uds_checksum = struct.pack(">I", zlib.crc32(binary_data) & 0xFFFFFFFF)
 
         output_blocks[filename] = PreparedBlockData(
             blocknum,
@@ -129,11 +131,15 @@ def prepare_blocks(flash_info: constants.FlashInfo, input_blocks: dict, callback
             0x1,
             0x1,
             should_erase,
-            flash_info.block_checksums[blocknum],
+            uds_checksum,
             block.block_name,
         )
 
-    return output_blocks
+    # Guarantee DRIVER (2) is flashed before ASW (3) and CAL (4).
+    ordered = dict(
+        sorted(output_blocks.items(), key=lambda item: item[1].block_number)
+    )
+    return ordered
 
 
 def checksum(flash_info, input_blocks):
@@ -216,6 +222,12 @@ def flash_bin(
     interface_path: Optional[str] = None,
     stmin_override: Optional[int] = None,
 ):
+    block_nums = [b.block_number for b in input_blocks.values()]
+    if any(n > 2 for n in block_nums) and 2 not in block_nums:
+        raise ValueError(
+            "Refusing to flash DSG ASW/CAL without DRIVER (block 2): "
+            "Temic DSG requires uploading the RAM flash driver (FD_2) in the same programming session."
+        )
     prepared_blocks = prepare_blocks(flash_info, input_blocks, callback)
     flash_uds.flash_blocks(
         flash_info=flash_info,
@@ -223,5 +235,5 @@ def flash_bin(
         callback=callback,
         interface=interface,
         interface_path=interface_path,
-        stmin_override=constants.DSG_STMIN,
+        stmin_override=stmin_override if stmin_override is not None else constants.DSG_STMIN,
     )

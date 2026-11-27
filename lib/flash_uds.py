@@ -115,7 +115,19 @@ def flash_block(
         address_format=8,
         memorysize_format=32,
     )
-    client.request_download(memloc, dfi=dfi)
+    dl_response = client.request_download(memloc, dfi=dfi)
+    transfer_size = flash_info.block_transfer_sizes[block_number]
+    max_block_len = getattr(
+        getattr(dl_response, "service_data", None), "max_length", None
+    )
+    if isinstance(max_block_len, int) and max_block_len > 2:
+        negotiated_payload = max_block_len - 2
+        if negotiated_payload < transfer_size:
+            detailedLogger.info(
+                "Clamping block transfer size from %d to %d bytes (ECU maxNumberOfBlockLength=%d)"
+                % (transfer_size, negotiated_payload, max_block_len)
+            )
+            transfer_size = negotiated_payload
 
     if callback:
         callback(
@@ -124,16 +136,13 @@ def flash_block(
             flasher_progress=0,
         )
 
-    detailedLogger.info("Transferring data... " + str(len(data)) + " bytes to write")
+    detailedLogger.info(
+        "Transferring data... %d bytes to write (chunk=%d)" % (len(data), transfer_size)
+    )
     # Transfer Data
     counter = 1
-    for block_base_address in range(
-        0, len(data), flash_info.block_transfer_sizes[block_number]
-    ):
-        block_end = min(
-            len(data),
-            block_base_address + flash_info.block_transfer_sizes[block_number],
-        )
+    for block_base_address in range(0, len(data), transfer_size):
+        block_end = min(len(data), block_base_address + transfer_size)
         progress = round(100 * (block_end / len(data)), 1)
         if callback:
             callback(
@@ -738,3 +747,112 @@ def read_ecu_data(
             )
 
         return ecuInfo
+
+
+def probe_tcu(
+    flash_info: constants.FlashInfo,
+    interface="CAN",
+    test_sa2: bool = False,
+    callback=None,
+    interface_path=None,
+):
+    """Non-destructive live verification before flashing.
+
+    Opens Extended Diagnostic Session, reads identification DIDs, and executes
+    routine 0x0203 (Check Programming Preconditions). When ``test_sa2=True``,
+    additionally enters Programming Session (10 02), verifies SA2 Seed/Key
+    level 17 authentication, and performs a clean Hard Reset (11 01).
+    Never erases or writes flash memory or fingerprints.
+    """
+
+    class GenericStringCodec(udsoncan.DidCodec):
+        def encode(self, val):
+            return bytes(val)
+
+        def decode(self, payload):
+            return str(payload, "ascii")
+
+        def __len__(self):
+            raise udsoncan.DidCodec.ReadAllRemainingData
+
+    class GenericBytesCodec(udsoncan.DidCodec):
+        def encode(self, val):
+            return bytes(val)
+
+        def decode(self, payload):
+            return payload.hex()
+
+        def __len__(self):
+            raise udsoncan.DidCodec.ReadAllRemainingData
+
+    conn = connection_setup(
+        interface=interface,
+        rxid=flash_info.control_module_identifier.rxid,
+        txid=flash_info.control_module_identifier.txid,
+        interface_path=interface_path,
+    )
+
+    result = {
+        "ecu_info": {},
+        "preconditions_ok": False,
+        "sa2_tested": False,
+        "sa2_ok": False,
+    }
+
+    with Client(
+        conn, request_timeout=5, config=configs.default_client_config
+    ) as client:
+        def volkswagen_security_algo(level: int, seed: bytes, params=None) -> bytes:
+            vs = Sa2SeedKey(flash_info.sa2_script, int.from_bytes(seed, "big"))
+            return vs.execute().to_bytes(4, "big")
+
+        client.config["security_algo"] = volkswagen_security_algo
+        client.config["data_identifiers"] = {}
+        for data_record in constants.data_records:
+            if data_record.parse_type == 0:
+                client.config["data_identifiers"][
+                    data_record.address
+                ] = GenericStringCodec
+            elif data_record.parse_type == 2:
+                client.config["data_identifiers"][
+                    data_record.address
+                ] = WorkshopCodeCodec
+            else:
+                client.config["data_identifiers"][
+                    data_record.address
+                ] = GenericBytesCodec
+
+        client.change_session(
+            services.DiagnosticSessionControl.Session.extendedDiagnosticSession
+        )
+        client.session_timing["p2_server_max"] = 30
+        client.config["request_timeout"] = 30
+
+        for i in range(33, 48):
+            did = constants.data_records[i]
+            result["ecu_info"][did.description] = read_data_or_empty(
+                client, did.address
+            )
+
+        client.start_routine(0x0203)
+        result["preconditions_ok"] = True
+
+        if test_sa2:
+            result["sa2_tested"] = True
+            client.change_session(
+                services.DiagnosticSessionControl.Session.programmingSession
+            )
+            try:
+                client.unlock_security_access(17)
+                result["sa2_ok"] = True
+            finally:
+                client.ecu_reset(services.ECUReset.ResetType.hardReset)
+
+        if callback:
+            callback(
+                flasher_step="DONE",
+                flasher_status="PROBE COMPLETE",
+                flasher_progress=100,
+            )
+
+    return result
